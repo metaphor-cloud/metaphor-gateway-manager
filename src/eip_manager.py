@@ -55,6 +55,22 @@ class PoolExhausted(Exception):
     """No pool slot freed before the launch deadline."""
 
 
+class PoolLookupFailed(Exception):
+    """The pool's state could not be read. Distinct from an empty pool: an API
+    error says nothing about whether a slot is free, so it must never lead to a
+    transient EIP or to pool_exhausted. `permanent` marks an answer retrying
+    cannot change (an allocation id that does not exist)."""
+
+    def __init__(self, message, permanent=False):
+        super().__init__(message)
+        self.permanent = permanent
+
+
+# describe_addresses answers that no amount of waiting fixes.
+PERMANENT_LOOKUP_CODES = ("InvalidAllocationID.NotFound", "InvalidAllocationID.Malformed",
+                          "InvalidParameterValue")
+
+
 class Config:
     """Runtime configuration sourced from environment variables."""
 
@@ -142,27 +158,54 @@ def create_and_attach_eni(cfg, clients, iid, subnet_id, tags):
 
 
 def find_free_pool_eips(clients, pool):
-    """Return the AllocationIds of the pool's unassociated EIPs, in pool order."""
+    """Return the AllocationIds of the pool's unassociated EIPs, in pool order.
+    Raises PoolLookupFailed when the pool cannot be read: an empty list means the
+    pool is fully held, and an API failure must not look like that."""
     if not pool:
         return []
     try:
         addrs = clients.ec2.describe_addresses(AllocationIds=pool)["Addresses"]
     except Exception as e:
-        logger.error("describe_addresses for pool %s failed: %s", pool, e)
-        return []
+        code = e.response.get("Error", {}).get("Code", "") if isinstance(e, ClientError) else ""
+        permanent = code in PERMANENT_LOOKUP_CODES
+        logger.error("describe_addresses for pool %s failed (reason=pool_lookup_failed permanent=%s): %s: %s",
+                     pool, permanent, type(e).__name__, e)
+        raise PoolLookupFailed(f"{type(e).__name__}: {e}", permanent=permanent) from e
     free = {a["AllocationId"] for a in addrs if not a.get("AssociationId")}
     return [p for p in pool if p in free]
 
 
-def claim_free_pool_eip(clients, pool, ni):
+def lookup_pool(clients, pool, iid, az, heartbeat, deadline):
+    """find_free_pool_eips, retried within the launch's own wait budget until it
+    can tell. Gives up at the deadline (or at once for a permanent answer) with
+    PoolLookupFailed, which the handler turns into ABANDON."""
+    started = time.monotonic()
+    last_beat = started
+    while True:
+        try:
+            return find_free_pool_eips(clients, pool)
+        except PoolLookupFailed as e:
+            now = time.monotonic()
+            if e.permanent or now + POOL_POLL_SECONDS >= deadline:
+                logger.error("cannot read the pool in %s for %s after %.0fs (reason=pool_lookup_exhausted): %s",
+                             az, iid, now - started, e)
+                raise
+            if heartbeat and now - last_beat >= HEARTBEAT_SECONDS:
+                heartbeat()
+                last_beat = now
+            time.sleep(POOL_POLL_SECONDS)
+
+
+def claim_free_pool_eip(clients, pool, ni, lookup=None):
     """Associate the first free pool EIP with ``ni`` and return its AllocationId,
-    or None when every slot is held.
+    or None when every slot is held. ``lookup`` replaces find_free_pool_eips
+    (the launch passes a retrying one).
 
     AllowReassociation=False makes the claim atomic: two launches in one AZ can
     both see the same slot free, and with reassociation allowed the second would
     silently take it from the first. Here the loser gets
     Resource.AlreadyAssociated and moves on to the next slot."""
-    for alloc_id in find_free_pool_eips(clients, pool):
+    for alloc_id in (lookup or find_free_pool_eips)(clients, pool):
         try:
             clients.ec2.associate_address(AllocationId=alloc_id, NetworkInterfaceId=ni, AllowReassociation=False)
             return alloc_id
@@ -185,8 +228,9 @@ def wait_for_pool_eip(clients, pool, ni, iid, az, heartbeat, deadline):
     last_beat = started
     logger.info("pool in %s fully held (%d EIP(s)); %s waiting for a slot to free (reason=pool_wait)",
                 az, len(pool), iid)
+    lookup = lambda c, p: lookup_pool(c, p, iid, az, heartbeat, deadline)  # noqa: E731
     while True:
-        alloc_id = claim_free_pool_eip(clients, pool, ni)
+        alloc_id = claim_free_pool_eip(clients, pool, ni, lookup=lookup)
         if alloc_id:
             logger.info("claimed pool EIP %s for %s in %s after %.0fs", alloc_id, iid, az,
                         time.monotonic() - started)
@@ -238,13 +282,16 @@ def launch(cfg, clients, iid, heartbeat=None, deadline=None):
     subnet_id = az_map[az]["subnet"]
     pool = az_map[az]["pool"]
     ni = create_and_attach_eni(cfg, clients, iid, subnet_id, make_tags(cfg, iid))
+    if deadline is None:
+        deadline = time.monotonic() + DEFAULT_POOL_WAIT_SECONDS
     try:
-        alloc_id = claim_free_pool_eip(clients, pool, ni)
+        # A pool that cannot be read is retried inside the launch's wait budget
+        # and then fails the launch: it is never a reason to allocate a transient.
+        alloc_id = claim_free_pool_eip(
+            clients, pool, ni, lookup=lambda c, p: lookup_pool(c, p, iid, az, heartbeat, deadline))
         if alloc_id:
             logger.info("claimed pool EIP %s for %s in %s", alloc_id, iid, az)
         elif cfg.eips_per_az >= 2 and pool:
-            if deadline is None:
-                deadline = time.monotonic() + DEFAULT_POOL_WAIT_SECONDS
             alloc_id = wait_for_pool_eip(clients, pool, ni, iid, az, heartbeat, deadline)
         else:
             if pool:
@@ -419,13 +466,53 @@ def terminate(cfg, clients, iid):
         logger.info("cleaned up ENI %s for %s", ni, iid)
 
 
+HOOK_FIELDS = ("EC2InstanceId", "LifecycleHookName", "AutoScalingGroupName", "LifecycleTransition")
+
+
+def complete_without_config(d, reason, err):
+    """The function could not be set up. Complete the hook anyway when the event
+    says enough to: ABANDON a launch (CONTINUE would put an instance with no
+    managed ENI or EIP InService) and CONTINUE a terminate (holding a dying
+    instance cannot help it). Otherwise the hook sits out its HeartbeatTimeout."""
+    iid = d.get("EC2InstanceId")
+    logger.error("cannot run the EIP manager for %s (reason=%s): %s: %s", iid, reason, type(err).__name__, err)
+    missing = [k for k in HOOK_FIELDS if not d.get(k)]
+    if missing:
+        logger.error("cannot complete the lifecycle action (reason=event_incomplete): missing %s", ", ".join(missing))
+        return
+    result = "ABANDON" if "LAUNCHING" in d["LifecycleTransition"] else "CONTINUE"
+    try:
+        boto3.client("autoscaling").complete_lifecycle_action(
+            LifecycleHookName=d["LifecycleHookName"], AutoScalingGroupName=d["AutoScalingGroupName"],
+            InstanceId=iid, LifecycleActionResult=result)
+        logger.info("completed the lifecycle action for %s with %s (reason=%s)", iid, result, reason)
+    except Exception as e:
+        logger.error("could not complete the lifecycle action for %s (reason=complete_failed): %s: %s",
+                     iid, type(e).__name__, e)
+
+
 def handler(event, context):
-    cfg = Config()
-    clients = Clients()
-    d = event["detail"]
+    d = event.get("detail", {})
+    asg = d.get("AutoScalingGroupName")
+    # The EventBridge rule is the first filter; this is the second. An event for
+    # another group must not act on its instance or complete its hook.
+    expected = os.environ.get("ASG_NAME")
+    if expected and asg != expected:
+        logger.warning("ignoring %s for group %s, this function serves %s (reason=foreign_asg)",
+                       d.get("EC2InstanceId"), asg, expected)
+        return
+    try:
+        cfg = Config()
+        clients = Clients()
+    except Exception as e:
+        complete_without_config(d, "config_error", e)
+        return
+    missing = [k for k in HOOK_FIELDS if not d.get(k)]
+    if missing:
+        logger.error("ignoring an event with no %s (reason=event_incomplete)", ", ".join(missing))
+        return
     iid = d["EC2InstanceId"]
     hook = d["LifecycleHookName"]
-    asg = d["AutoScalingGroupName"]
     launching = "LAUNCHING" in d["LifecycleTransition"]
     # A launch that failed must ABANDON, not CONTINUE: CONTINUE puts an instance
     # with no managed ENI or EIP InService, GWLB hashes flows to it and they

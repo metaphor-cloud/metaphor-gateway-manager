@@ -567,3 +567,167 @@ def test_eips_per_az_one_still_uses_a_transient(aws, monkeypatch):
     app.launch(cfg, clients, run_instance(clients.ec2, subnets[0]))
 
     assert len(all_alloc_ids(clients.ec2)) == 2
+
+
+# --------------------------------------------------------------------------- #
+# A pool that cannot be read is not an empty pool
+# --------------------------------------------------------------------------- #
+
+def _throttle():
+    return ClientError({"Error": {"Code": "RequestLimitExceeded", "Message": "slow down"}}, "DescribeAddresses")
+
+
+def _flaky_describe_addresses(clients, failures, error=_throttle):
+    """Make describe_addresses fail `failures` times (None: always), then work."""
+    real = clients.ec2
+    clients.ec2 = Mock(wraps=real)
+    state = {"left": failures}
+
+    def describe(**kw):
+        if state["left"] is None or state["left"] > 0:
+            if state["left"] is not None:
+                state["left"] -= 1
+            raise error()
+        return real.describe_addresses(**kw)
+
+    clients.ec2.describe_addresses.side_effect = describe
+    return real
+
+
+def _one_az_pool(clients, per_az):
+    _, sg, subnets = setup_network(clients.ec2, [AZ_A])
+    eips = alloc_eips(clients.ec2, per_az)
+    cfg = make_cfg(public_sg=sg, public_subnets=subnets[0], eips_per_az=per_az,
+                   eip_allocation_ids=",".join(eips))
+    return cfg, subnets, eips
+
+
+@pytest.mark.parametrize("per_az", [1, 2])
+def test_a_transient_lookup_error_is_retried_and_never_allocates_a_transient(aws, monkeypatch, per_az):
+    clients = app.Clients()
+    cfg, subnets, eips = _one_az_pool(clients, per_az)
+    real = _flaky_describe_addresses(clients, failures=3)
+    sleeps = Mock()
+    monkeypatch.setattr(app.time, "sleep", sleeps)
+    iid = run_instance(real, subnets[0])
+
+    app.launch(cfg, clients, iid, deadline=app.time.monotonic() + 600)
+
+    assert sleeps.call_count == 3, "each failed lookup waited and tried again"
+    assert all_alloc_ids(real) == set(eips), "no transient EIP was allocated"
+    eni = app.get_managed_eni(cfg, clients, iid)
+    assert addr(real, eni["Association"]["AllocationId"])["AllocationId"] in eips
+
+
+def test_a_lookup_that_keeps_failing_fails_the_launch_without_calling_the_pool_exhausted(aws, monkeypatch, caplog):
+    clients = app.Clients()
+    cfg, subnets, eips = _one_az_pool(clients, 1)
+    real = _flaky_describe_addresses(clients, failures=None)
+    monkeypatch.setattr(app.time, "sleep", Mock())
+    iid = run_instance(real, subnets[0])
+
+    with pytest.raises(app.PoolLookupFailed) as e:
+        app.launch(cfg, clients, iid, deadline=app.time.monotonic() + 1)
+
+    assert not isinstance(e.value, app.PoolExhausted)
+    assert all_alloc_ids(real) == set(eips)
+    assert app.get_managed_eni(cfg, clients, iid) is None, "the ENI was cleaned up"
+    assert "reason=pool_lookup_failed" in caplog.text
+    assert "reason=pool_lookup_exhausted" in caplog.text
+    assert "reason=pool_exhausted" not in caplog.text
+
+
+def test_a_pool_allocation_that_does_not_exist_fails_at_once(aws, monkeypatch):
+    clients = app.Clients()
+    cfg, subnets, eips = _one_az_pool(clients, 1)
+    real = clients.ec2
+    cfg.user_eips = ["eipalloc-0000000000000dead"]
+    cfg.eips_per_az = 1
+    sleeps = Mock()
+    monkeypatch.setattr(app.time, "sleep", sleeps)
+    iid = run_instance(real, subnets[0])
+
+    with pytest.raises(app.PoolLookupFailed) as e:
+        app.launch(cfg, clients, iid)
+
+    assert e.value.permanent
+    sleeps.assert_not_called()
+    assert all_alloc_ids(real) == set(eips), "no transient in place of the bad slot"
+
+
+def test_find_free_pool_eips_does_not_swallow_an_api_error(aws):
+    clients = app.Clients()
+    cfg, subnets, eips = _one_az_pool(clients, 2)
+    _flaky_describe_addresses(clients, failures=None)
+    with pytest.raises(app.PoolLookupFailed):
+        app.find_free_pool_eips(clients, eips)
+
+
+# --------------------------------------------------------------------------- #
+# An event for another group, and a function that cannot be configured
+# --------------------------------------------------------------------------- #
+
+def test_an_event_for_another_group_is_ignored_and_logged(monkeypatch, caplog):
+    monkeypatch.setenv("ASG_NAME", "mine-asg")
+    built = Mock()
+    monkeypatch.setattr(app, "Config", built)
+    monkeypatch.setattr(app, "Clients", built)
+    asg = Mock()
+    monkeypatch.setattr(app.boto3, "client", lambda name, **kw: asg)
+    event = _hook_event("i-other", "launch-hook", "LAUNCHING")
+    event["detail"]["AutoScalingGroupName"] = "someone-elses-asg"
+
+    app.handler(event, None)
+
+    built.assert_not_called()
+    asg.complete_lifecycle_action.assert_not_called()
+    assert "reason=foreign_asg" in caplog.text and "someone-elses-asg" in caplog.text
+
+
+def test_an_event_for_this_group_is_still_served(monkeypatch):
+    monkeypatch.setenv("ASG_NAME", "test-asg")
+    fake = _fake_clients(monkeypatch)
+    launch = Mock()
+    monkeypatch.setattr(app, "launch", launch)
+
+    app.handler(_hook_event("i-abc", "launch-hook", "LAUNCHING"), None)
+
+    launch.assert_called_once()
+    fake.asg.complete_lifecycle_action.assert_called_once()
+
+
+def test_a_config_error_abandons_a_launch_and_says_why(monkeypatch, caplog):
+    monkeypatch.delenv("ASG_NAME", raising=False)
+    monkeypatch.delenv("PUBLIC_SECURITY_GROUP", raising=False)
+    asg = Mock()
+    monkeypatch.setattr(app.boto3, "client", lambda name, **kw: asg)
+
+    app.handler(_hook_event("i-abc", "launch-hook", "LAUNCHING"), None)
+
+    asg.complete_lifecycle_action.assert_called_once_with(
+        LifecycleHookName="launch-hook", AutoScalingGroupName="test-asg",
+        InstanceId="i-abc", LifecycleActionResult="ABANDON")
+    assert "reason=config_error" in caplog.text
+
+
+def test_a_config_error_does_not_hold_a_terminating_instance(monkeypatch):
+    monkeypatch.delenv("ASG_NAME", raising=False)
+    monkeypatch.delenv("PUBLIC_SECURITY_GROUP", raising=False)
+    asg = Mock()
+    monkeypatch.setattr(app.boto3, "client", lambda name, **kw: asg)
+
+    app.handler(_hook_event("i-abc", "terminate-hook", "TERMINATING"), None)
+
+    assert asg.complete_lifecycle_action.call_args.kwargs["LifecycleActionResult"] == "CONTINUE"
+
+
+def test_a_config_error_on_an_incomplete_event_is_logged_not_guessed_at(monkeypatch, caplog):
+    monkeypatch.delenv("ASG_NAME", raising=False)
+    monkeypatch.delenv("PUBLIC_SECURITY_GROUP", raising=False)
+    asg = Mock()
+    monkeypatch.setattr(app.boto3, "client", lambda name, **kw: asg)
+
+    app.handler({"detail": {"EC2InstanceId": "i-abc"}}, None)
+
+    asg.complete_lifecycle_action.assert_not_called()
+    assert "reason=event_incomplete" in caplog.text
