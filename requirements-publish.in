@@ -1,0 +1,5 @@
+# Direct dependencies of the publish build. requirements-publish.txt is the
+# compiled, hashed lock: regenerate it with
+#   pip-compile --generate-hashes --allow-unsafe --strip-extras requirements-publish.in
+aws-sam-cli
+cfn-lint

@@ -1,0 +1,8 @@
+# Direct dependencies of the test build. requirements-dev.txt is the compiled,
+# hashed lock: regenerate it with
+#   pip-compile --generate-hashes --allow-unsafe --strip-extras requirements-dev.in
+boto3>=1.34
+moto[ec2,autoscaling,elbv2,sns,sqs,ssm]>=5.0
+pytest>=8.0
+cfn-lint
+pyyaml

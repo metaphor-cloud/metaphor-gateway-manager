@@ -141,7 +141,51 @@ Resources:
   # ---------------------------------------------------------------------------
   # IAM
   # ---------------------------------------------------------------------------
-  CodeBuildRole:
+  # What every build needs. A managed policy so the two roles below cannot drift.
+  BuildBasePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # What CodeBuild needs to place a build's network interface in
+          # BuildVpcId. Harmless when the builds run outside a VPC.
+          - Effect: Allow
+            Action:
+              - ec2:CreateNetworkInterface
+              - ec2:DeleteNetworkInterface
+              - ec2:DescribeDhcpOptions
+              - ec2:DescribeNetworkInterfaces
+              - ec2:DescribeSecurityGroups
+              - ec2:DescribeSubnets
+              - ec2:DescribeVpcs
+            Resource: '*'
+          - Effect: Allow
+            Action: ec2:CreateNetworkInterfacePermission
+            Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+            Condition:
+              StringEquals:
+                'ec2:AuthorizedService': codebuild.amazonaws.com
+          - Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${AWS::StackName}-*'
+          - Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:GetBucketLocation
+              - s3:ListBucket
+            Resource:
+              - !GetAtt ArtifactBucket.Arn
+              - !Sub '${ArtifactBucket.Arn}/*'
+
+  # Runs the tests: arbitrary pytest code and every dependency it installs. It
+  # holds NO publish authority, so a compromised test or package cannot put a
+  # version into the public application or change who may deploy it.
+  TestBuildRole:
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
@@ -151,40 +195,25 @@ Resources:
             Principal:
               Service: codebuild.amazonaws.com
             Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref BuildBasePolicy
+
+  # The only role that can publish to the Serverless Application Repository or
+  # change the application's policy.
+  PublishBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref BuildBasePolicy
       Policies:
-        # What CodeBuild needs to place a build's network interface in
-        # BuildVpcId. Harmless when the builds run outside a VPC.
-        - PolicyName: BuildVpc
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - ec2:CreateNetworkInterface
-                  - ec2:DeleteNetworkInterface
-                  - ec2:DescribeDhcpOptions
-                  - ec2:DescribeNetworkInterfaces
-                  - ec2:DescribeSecurityGroups
-                  - ec2:DescribeSubnets
-                  - ec2:DescribeVpcs
-                Resource: '*'
-              - Effect: Allow
-                Action: ec2:CreateNetworkInterfacePermission
-                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
-                Condition:
-                  StringEquals:
-                    'ec2:AuthorizedService': codebuild.amazonaws.com
-        - PolicyName: Logs
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - logs:CreateLogGroup
-                  - logs:CreateLogStream
-                  - logs:PutLogEvents
-                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${AWS::StackName}-*'
-        - PolicyName: Artifacts
+        - PolicyName: SamPackages
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
@@ -195,18 +224,15 @@ Resources:
                   - s3:GetBucketLocation
                   - s3:ListBucket
                 Resource:
-                  - !GetAtt ArtifactBucket.Arn
-                  - !Sub '${ArtifactBucket.Arn}/*'
                   - !GetAtt SamPackageBucket.Arn
                   - !Sub '${SamPackageBucket.Arn}/*'
         - PolicyName: PublishToServerlessRepo
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
+              # Creating an application has no resource to name yet.
               - Effect: Allow
-                Action:
-                  - serverlessrepo:CreateApplication
-                  - serverlessrepo:ListApplications
+                Action: serverlessrepo:CreateApplication
                 Resource: '*'
               - Effect: Allow
                 Action:
@@ -216,7 +242,7 @@ Resources:
                   - serverlessrepo:ListApplicationVersions
                   - serverlessrepo:GetApplicationPolicy
                   - serverlessrepo:PutApplicationPolicy
-                Resource: !Sub 'arn:${AWS::Partition}:serverlessrepo:${AWS::Region}:${AWS::AccountId}:applications/*'
+                Resource: !Sub 'arn:${AWS::Partition}:serverlessrepo:${AWS::Region}:${AWS::AccountId}:applications/${ApplicationName}'
 
   CodePipelineRole:
     Type: AWS::IAM::Role
@@ -268,7 +294,7 @@ Resources:
           ignore_checks: [W1030]
     Properties:
       Name: !Sub '${AWS::StackName}-test'
-      ServiceRole: !GetAtt CodeBuildRole.Arn
+      ServiceRole: !GetAtt TestBuildRole.Arn
       VpcConfig: !If
         - InBuildVpc
         - VpcId: !Ref BuildVpcId
@@ -302,7 +328,7 @@ Resources:
           ignore_checks: [W1030]
     Properties:
       Name: !Sub '${AWS::StackName}-publish'
-      ServiceRole: !GetAtt CodeBuildRole.Arn
+      ServiceRole: !GetAtt PublishBuildRole.Arn
       VpcConfig: !If
         - InBuildVpc
         - VpcId: !Ref BuildVpcId
@@ -358,10 +384,16 @@ Resources:
                     - src/**
                     - tests/**
                     - template.yaml
+                    - requirements-dev.in
                     - requirements-dev.txt
+                    - requirements-publish.in
+                    - requirements-publish.txt
                     - buildspec-test.yml
                     - buildspec-publish.yml
                     - scripts/publish.sh
+                    - cfn/pipeline.yml
+                    - README.md
+                    - LICENSE
       Stages:
         - Name: Source
           Actions:

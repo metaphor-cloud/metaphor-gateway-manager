@@ -1,12 +1,13 @@
 version: 0.2
 
-# Run by cfn/pipeline.yml after the tests pass.
+# Run by cfn/pipeline.yml after the tests pass. Installs only from the hashed lock
+# (requirements-publish.txt): this build holds the SAR publish permissions.
 phases:
   install:
     runtime-versions:
       python: 3.12
     commands:
-      - pip install -q aws-sam-cli cfn-lint
+      - pip install -q --require-hashes -r requirements-publish.txt
   build:
     commands:
       - ./scripts/publish.sh
