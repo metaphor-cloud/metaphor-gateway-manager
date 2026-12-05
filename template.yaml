@@ -19,7 +19,7 @@ Metadata:
     ReadmeUrl: README.md
     Labels: ['metaphor', 'nat', 'gwlb', 'eip', 'autoscaling', 'lifecycle-hook']
     HomePageUrl: https://github.com/metaphor-cloud/metaphor-gateway-manager
-    SemanticVersion: 0.4.0
+    SemanticVersion: 1.0.0
     SourceCodeUrl: https://github.com/metaphor-cloud/metaphor-gateway-manager
 
   AWS::CloudFormation::Interface:
