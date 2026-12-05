@@ -25,6 +25,13 @@ The function runs OUTSIDE the VPC on purpose: from a private subnet its only
 path to the EC2 and Auto Scaling APIs would be this gateway, through the very
 ENI it is moving.
 
+Time is budgeted from the Lambda deadline, not from fixed per-step caps. The
+forward steps (ready, detach, attach, egress) share what is left after keeping
+back RESTORE_RESERVE_SECONDS, enough to put the ENI back and then complete the
+hook, so the function is never killed with the ENI detached from the serving
+gateway. Once the ENI has moved there is exactly one way out: either the new
+instance holds it and reported egress, or restore() runs inside the reserve.
+
 Idempotent on redelivery: it reads where the ENI is before acting, so a retried
 event that finds the ENI already on the new instance goes straight to step 5.
 
@@ -53,6 +60,19 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 STATE_TAG = "metaphor:gateway-state"
+
+# EC2 takes ~35s of a ~45s cutover to detach and hot-plug an interface; these are
+# the longest a single detach or attach is allowed to take.
+DETACH_TIMEOUT_SECONDS = 120
+ATTACH_TIMEOUT_SECONDS = 120
+# Kept back at the very end for hook.complete() and the refresh check.
+COMPLETE_MARGIN_SECONDS = 30
+# Kept back after the forward steps: a restore is a detach plus an attach, then
+# the hook is completed. Lambda's Timeout and the launch hook's HeartbeatTimeout
+# in the templates are tied to this by a shape test.
+RESTORE_RESERVE_SECONDS = DETACH_TIMEOUT_SECONDS + ATTACH_TIMEOUT_SECONDS + COMPLETE_MARGIN_SECONDS
+# Used when the handler has no Lambda context to read a deadline from.
+DEFAULT_TOTAL_SECONDS = 900
 
 
 def egress_enis(asg_names, eni_ids):
@@ -87,6 +107,26 @@ class Clients:
 
 class CutoverFailed(Exception):
     """The cutover cannot complete; the reason code is the message."""
+
+
+class Budget:
+    """One overall deadline, split into a forward window and a restore window.
+
+    forward(cap) is how long a forward step may wait: its own cap, or what is
+    left before the restore reserve begins. restore(cap) is how long a restore
+    wait may take: its cap, or what is left before the hook-completion margin."""
+
+    def __init__(self, total_seconds, clock=time.monotonic):
+        self.clock = clock
+        end = clock() + total_seconds
+        self.forward_end = end - RESTORE_RESERVE_SECONDS
+        self.restore_end = end - COMPLETE_MARGIN_SECONDS
+
+    def forward(self, cap):
+        return max(0.0, min(cap, self.forward_end - self.clock()))
+
+    def restore(self, cap):
+        return max(0.0, min(cap, self.restore_end - self.clock()))
 
 
 def instance(clients, iid):
@@ -141,49 +181,64 @@ class Hook:
             LifecycleActionResult=result)
 
 
-def wait_for(cfg, hook, what, timeout, check, sleep=time.sleep, clock=time.monotonic):
+def wait_for(cfg, hook, what, timeout, check, sleep=time.sleep, clock=time.monotonic, reason="timeout"):
     deadline = clock() + timeout
     while True:
         if check():
             return
         if clock() >= deadline:
-            raise CutoverFailed(f"{what}_timeout")
+            raise CutoverFailed(f"{what}_{reason}")
         hook.beat()
         sleep(cfg.poll_seconds)
 
 
-def wait_state(cfg, clients, hook, iid, want, timeout, **kw):
+def step_wait(cfg, hook, budget, phase, what, cap, check, **kw):
+    """wait_for bounded by the cap and by the budget; running out of budget is
+    reported as `<what>_deadline` so the log says which limit ended the wait."""
+    allowed = budget.forward(cap) if phase == "forward" else budget.restore(cap)
+    reason = "timeout" if allowed >= cap else "deadline"
+    wait_for(cfg, hook, what, allowed, check, reason=reason, **kw)
+
+
+def wait_state(cfg, clients, hook, budget, iid, want, cap, **kw):
     def check():
         inst = instance(clients, iid)
         if inst is None or inst["State"]["Name"] not in ("pending", "running"):
             raise CutoverFailed("instance_gone")
         return gateway_state(inst) == want
-    wait_for(cfg, hook, f"state_{want}", timeout, check, **kw)
+    step_wait(cfg, hook, budget, "forward", f"state_{want}", cap, check, **kw)
 
 
-def detach(cfg, clients, hook, eni_id, **kw):
-    e = eni(clients, eni_id)
-    att = e.get("Attachment")
+def holder_of(clients, eni_id):
+    """(instance id, attachment id) of whoever holds the ENI, or (None, None)."""
+    att = eni(clients, eni_id).get("Attachment")
     if not att:
-        return None
-    holder = att.get("InstanceId")
-    logger.info("detaching %s from %s", eni_id, holder)
-    clients.ec2.detach_network_interface(AttachmentId=att["AttachmentId"])
-    wait_for(cfg, hook, "detach", 120, lambda: eni(clients, eni_id)["Status"] == "available", **kw)
-    return holder
+        return None, None
+    return att.get("InstanceId"), att.get("AttachmentId")
 
 
-def attach(cfg, clients, hook, eni_id, iid, **kw):
+def request_detach(clients, eni_id, attachment_id):
+    logger.info("detaching %s (attachment %s)", eni_id, attachment_id)
+    clients.ec2.detach_network_interface(AttachmentId=attachment_id)
+
+
+def wait_available(cfg, clients, hook, budget, phase, eni_id, **kw):
+    step_wait(cfg, hook, budget, phase, "detach", DETACH_TIMEOUT_SECONDS,
+              lambda: eni(clients, eni_id)["Status"] == "available", **kw)
+
+
+def attach(cfg, clients, hook, budget, phase, eni_id, iid, **kw):
     logger.info("attaching %s to %s at device %d", eni_id, iid, cfg.device_index)
     clients.ec2.attach_network_interface(
         NetworkInterfaceId=eni_id, InstanceId=iid, DeviceIndex=cfg.device_index)
-    wait_for(cfg, hook, "attach", 120,
-             lambda: eni(clients, eni_id).get("Attachment", {}).get("Status") == "attached", **kw)
+    step_wait(cfg, hook, budget, phase, "attach", ATTACH_TIMEOUT_SECONDS,
+              lambda: eni(clients, eni_id).get("Attachment", {}).get("Status") == "attached", **kw)
 
 
-def cutover(cfg, clients, hook, iid, **kw):
+def cutover(cfg, clients, hook, iid, budget=None, **kw):
     """Steps 1-5. Returns normally on success; raises CutoverFailed otherwise.
     Restores the ENI to its previous holder on a failure after it moved."""
+    budget = budget or Budget(DEFAULT_TOTAL_SECONDS, clock=kw.get("clock", time.monotonic))
     inst = instance(clients, iid)
     if inst is None:
         raise CutoverFailed("instance_gone")
@@ -193,30 +248,39 @@ def cutover(cfg, clients, hook, iid, **kw):
     else:
         raise CutoverFailed("no_primary_eni")
 
-    current = eni(clients, cfg.eni_id).get("Attachment", {}).get("InstanceId")
+    current, _ = holder_of(clients, cfg.eni_id)
     previous = None
     if current != iid:
-        wait_state(cfg, clients, hook, iid, "ready", cfg.ready_timeout, **kw)
+        wait_state(cfg, clients, hook, budget, iid, "ready", cfg.ready_timeout, **kw)
+        # The previous holder is recorded BEFORE anything waits: a detach that
+        # EC2 accepted but that is slow or never reported done still leaves
+        # restore() the instance to put the ENI back on.
+        previous, attachment_id = holder_of(clients, cfg.eni_id)
         try:
-            previous = detach(cfg, clients, hook, cfg.eni_id, **kw)
-            attach(cfg, clients, hook, cfg.eni_id, iid, **kw)
+            if attachment_id:
+                request_detach(clients, cfg.eni_id, attachment_id)
+                wait_available(cfg, clients, hook, budget, "forward", cfg.eni_id, **kw)
+            attach(cfg, clients, hook, budget, "forward", cfg.eni_id, iid, **kw)
         except Exception:
-            restore(cfg, clients, hook, previous, **kw)
+            restore(cfg, clients, hook, budget, previous, **kw)
             raise
     else:
         logger.info("%s already holds %s (redelivered event); confirming egress", iid, cfg.eni_id)
 
     try:
-        wait_state(cfg, clients, hook, iid, "egress", cfg.egress_timeout, **kw)
+        wait_state(cfg, clients, hook, budget, iid, "egress", cfg.egress_timeout, **kw)
     except Exception:
-        restore(cfg, clients, hook, previous, **kw)
+        restore(cfg, clients, hook, budget, previous, **kw)
         raise
 
 
-def restore(cfg, clients, hook, previous, **kw):
+def restore(cfg, clients, hook, budget, previous, **kw):
     """Put the ENI back on the instance it came from, if there was one and it
     is still running. Best effort: a failure here is logged at error, because
-    it leaves the stack's egress unattached until the next launch."""
+    it leaves the stack's egress unattached until the next launch.
+
+    Starts from where the ENI actually is: still attached to the previous holder
+    (a detach that never happened), mid-detach, free, or on the new instance."""
     if not previous:
         return
     try:
@@ -225,8 +289,15 @@ def restore(cfg, clients, hook, previous, **kw):
             logger.error("cannot restore %s: previous holder %s is not running (reason=restore_target_gone)",
                          cfg.eni_id, previous)
             return
-        detach(cfg, clients, hook, cfg.eni_id, **kw)
-        attach(cfg, clients, hook, cfg.eni_id, previous, **kw)
+        att = eni(clients, cfg.eni_id).get("Attachment")
+        if att and att.get("InstanceId") == previous and att.get("Status") == "attached":
+            logger.info("%s is still on %s; nothing to restore", cfg.eni_id, previous)
+            return
+        if att and att.get("Status") != "detaching":
+            request_detach(clients, cfg.eni_id, att["AttachmentId"])
+        if att:
+            wait_available(cfg, clients, hook, budget, "restore", cfg.eni_id, **kw)
+        attach(cfg, clients, hook, budget, "restore", cfg.eni_id, previous, **kw)
         logger.info("restored %s to %s", cfg.eni_id, previous)
     except Exception as e:
         logger.error("restoring %s to %s failed (reason=restore_failed): %s: %s",
@@ -293,19 +364,49 @@ def notify_refresh_cancelled(cfg, clients, asg, refresh_id, abandons):
                      asg, type(e).__name__, e)
 
 
+HOOK_FIELDS = ("LifecycleHookName", "AutoScalingGroupName", "LifecycleActionToken", "EC2InstanceId")
+
+
+def abandon_unconfigured(d, reason, err):
+    """The function could not even be set up (a bad environment, an event
+    missing fields). ABANDON the launch so the old gateway keeps serving and the
+    ASG does not sit out the hook's timeout, when the event says enough to do so."""
+    logger.error("cannot run the cutover for %s (reason=%s): %s: %s",
+                 d.get("EC2InstanceId"), reason, type(err).__name__, err)
+    missing = [k for k in HOOK_FIELDS if not d.get(k)]
+    if missing:
+        logger.error("cannot complete the lifecycle action (reason=event_incomplete): missing %s", ", ".join(missing))
+        return {"status": "error"}
+    try:
+        boto3.client("autoscaling").complete_lifecycle_action(
+            LifecycleHookName=d["LifecycleHookName"], AutoScalingGroupName=d["AutoScalingGroupName"],
+            LifecycleActionToken=d["LifecycleActionToken"], InstanceId=d["EC2InstanceId"],
+            LifecycleActionResult="ABANDON")
+    except Exception as e:
+        logger.error("could not complete the lifecycle action for %s (reason=complete_failed): %s: %s",
+                     d["EC2InstanceId"], type(e).__name__, e)
+        return {"status": "error"}
+    return {"status": "ABANDON"}
+
+
 def handler(event, context):
     d = event["detail"]
     if "LAUNCHING" not in d.get("LifecycleTransition", ""):
         logger.info("ignoring %s for %s", d.get("LifecycleTransition"), d.get("EC2InstanceId"))
         return {"status": "ignored"}
-    cfg, clients = Config(asg=d["AutoScalingGroupName"]), Clients()
-    hook = Hook(cfg, clients, d)
+    total = context.get_remaining_time_in_millis() / 1000 if context is not None else DEFAULT_TOTAL_SECONDS
+    budget = Budget(total)
+    try:
+        cfg, clients = Config(asg=d.get("AutoScalingGroupName")), Clients()
+        hook = Hook(cfg, clients, d)
+    except Exception as e:
+        return abandon_unconfigured(d, "config_error", e)
     iid = d["EC2InstanceId"]
     result = "ABANDON"
     try:
         if cfg.eni_id is None:
             raise CutoverFailed("unknown_group")
-        cutover(cfg, clients, hook, iid)
+        cutover(cfg, clients, hook, iid, budget=budget)
         result = "CONTINUE"
         logger.info("cutover to %s complete: %s at device %d", iid, cfg.eni_id, cfg.device_index)
     except CutoverFailed as e:

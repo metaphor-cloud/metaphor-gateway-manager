@@ -1,4 +1,4 @@
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import boto3
 import pytest
@@ -317,3 +317,250 @@ def test_a_launch_in_an_unmapped_group_is_abandoned_without_touching_anything(mo
     cutover.assert_not_called()
     assert fake.asg.complete_lifecycle_action.call_args.kwargs["LifecycleActionResult"] == "ABANDON"
     assert "reason=unknown_group" in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# One deadline for the whole cutover
+# --------------------------------------------------------------------------- #
+
+def _budget(t, total):
+    return app.Budget(total, clock=t.clock)
+
+
+def _cutover(c, conf, iid, t, budget):
+    hook = app.Hook(conf, c, detail(iid), clock=t.clock)
+    try:
+        app.cutover(conf, c, hook, iid, budget=budget, sleep=t.sleep, clock=t.clock)
+        result = "CONTINUE"
+    except Exception as e:
+        result = f"ABANDON:{e}"
+    hook.complete("CONTINUE" if result == "CONTINUE" else "ABANDON")
+    return result
+
+
+def test_the_budget_keeps_a_restore_reserve_back_from_the_forward_steps():
+    t = FakeTime()
+    b = _budget(t, 900)
+    assert b.forward(10_000) == 900 - app.RESTORE_RESERVE_SECONDS
+    assert b.restore(10_000) == 900 - app.COMPLETE_MARGIN_SECONDS
+    assert b.forward(30) == 30
+    t.now = 900 - app.RESTORE_RESERVE_SECONDS + 5
+    assert b.forward(10_000) == 0
+    assert b.restore(10_000) > 0, "the reserve is still there to restore with"
+
+
+def test_waiting_for_ready_stops_at_the_forward_deadline_not_the_configured_cap(aws):
+    ec2, sn, egress = world()
+    new = launch(ec2, sn)
+    c = clients_with_mock_asg()
+    conf = cfg(egress)
+    conf.ready_timeout = 10_000
+    t = FakeTime()
+
+    result = _cutover(c, conf, new, t, _budget(t, app.RESTORE_RESERVE_SECONDS + 100))
+
+    assert result == "ABANDON:state_ready_deadline"
+    assert t.now <= 110, "the wait ended with the forward window, long before the cap"
+
+
+def test_a_stalled_attach_is_cut_off_early_enough_to_restore_the_eni(aws):
+    # The ENI has left the old instance and the attach to the new one never lands.
+    # The attach wait is bounded by the forward window, so the reserve is left for
+    # the restore and the ENI is back on the old instance before the deadline.
+    ec2, sn, egress = world()
+    old = launch(ec2, sn)
+    ec2.attach_network_interface(NetworkInterfaceId=egress, InstanceId=old, DeviceIndex=1)
+    new = launch(ec2, sn)
+    tag(ec2, new, "ready")
+    c = clients_with_mock_asg()
+    real = c.ec2
+    c.ec2 = Mock(wraps=real)
+
+    def attach(**kw):
+        if kw["InstanceId"] == new:
+            return {}
+        return real.attach_network_interface(**kw)
+
+    c.ec2.attach_network_interface.side_effect = attach
+    t = FakeTime()
+    total = 400
+    conf = cfg(egress)
+
+    result = _cutover(c, conf, new, t, _budget(t, total))
+
+    assert result.startswith("ABANDON:attach_"), result
+    assert holder(ec2, egress) == old
+    assert t.now <= total - app.COMPLETE_MARGIN_SECONDS, "the hook still has its margin to complete in"
+    assert completed_with(c) == "ABANDON"
+
+
+# --------------------------------------------------------------------------- #
+# detach(): the previous holder is known before anything waits
+# --------------------------------------------------------------------------- #
+
+def test_a_detach_that_never_completes_leaves_the_eni_on_the_old_instance(aws):
+    ec2, sn, egress = world()
+    old = launch(ec2, sn)
+    ec2.attach_network_interface(NetworkInterfaceId=egress, InstanceId=old, DeviceIndex=1)
+    new = launch(ec2, sn)
+    tag(ec2, new, "ready")
+    c = clients_with_mock_asg()
+    c.ec2 = Mock(wraps=c.ec2)
+    c.ec2.detach_network_interface.side_effect = lambda **kw: {}   # accepted, never done
+    t = FakeTime()
+
+    result = _cutover(c, cfg(egress), new, t, _budget(t, 900))
+
+    assert result == "ABANDON:detach_timeout"
+    assert holder(ec2, egress) == old
+    assert completed_with(c) == "ABANDON"
+
+
+def test_a_slow_detach_is_undone_by_reattaching_to_the_previous_holder(aws):
+    # EC2 did detach the ENI, but the wait never saw it become available. Before
+    # the fix `previous` was still None here, restore() returned at once and the
+    # ENI stayed in limbo while the old gateway kept serving without it.
+    ec2, sn, egress = world()
+    old = launch(ec2, sn)
+    ec2.attach_network_interface(NetworkInterfaceId=egress, InstanceId=old, DeviceIndex=1)
+    new = launch(ec2, sn)
+    tag(ec2, new, "ready")
+    c = clients_with_mock_asg()
+    real = c.ec2
+    c.ec2 = Mock(wraps=real)
+    stale = {"on": False}
+
+    def detach(**kw):
+        real.detach_network_interface(**kw)
+        stale["on"] = True   # from here until restore, the API still says in-use
+        return {}
+
+    def describe(**kw):
+        out = real.describe_network_interfaces(**kw)
+        if stale["on"] and kw.get("NetworkInterfaceIds") == [egress]:
+            for n in out["NetworkInterfaces"]:
+                n["Status"] = "in-use"
+        return out
+
+    c.ec2.detach_network_interface.side_effect = detach
+    c.ec2.describe_network_interfaces.side_effect = describe
+    real_restore = app.restore
+
+    def restore(*a, **kw):
+        stale["on"] = False
+        return real_restore(*a, **kw)
+
+    t = FakeTime()
+    with patch.object(app, "restore", restore):
+        result = _cutover(c, cfg(egress), new, t, _budget(t, 900))
+
+    assert result == "ABANDON:detach_timeout"
+    assert holder(ec2, egress) == old, "the ENI went back to the instance it came from"
+    assert ec2.describe_network_interfaces(NetworkInterfaceIds=[egress])["NetworkInterfaces"][0][
+        "Attachment"]["DeviceIndex"] == 1
+
+
+def test_restore_handles_an_eni_that_is_still_detaching(aws):
+    ec2, sn, egress = world()
+    old = launch(ec2, sn)
+    c = clients_with_mock_asg()
+    conf = cfg(egress)
+    states = iter(["detaching", "detaching", "available"])
+    real_eni = app.eni
+
+    def fake_eni(clients, eni_id):
+        e = real_eni(clients, eni_id)
+        s = next(states, "available")
+        if s == "detaching":
+            e["Attachment"] = {"InstanceId": old, "AttachmentId": "eni-attach-1", "Status": "detaching"}
+            e["Status"] = "in-use"
+        else:
+            e.pop("Attachment", None)
+            e["Status"] = "available"
+        return e
+
+    t = FakeTime()
+    hook = app.Hook(conf, c, detail(old), clock=t.clock)
+    with patch.object(app, "eni", fake_eni), patch.object(app, "attach") as attach:
+        app.restore(conf, c, hook, _budget(t, 900), old, sleep=t.sleep, clock=t.clock)
+
+    attach.assert_called_once()
+    assert attach.call_args.args[-1] == old
+
+
+def test_restore_does_nothing_when_the_eni_never_left(aws):
+    ec2, sn, egress = world()
+    old = launch(ec2, sn)
+    ec2.attach_network_interface(NetworkInterfaceId=egress, InstanceId=old, DeviceIndex=1)
+    c = clients_with_mock_asg()
+    c.ec2 = Mock(wraps=c.ec2)
+    t = FakeTime()
+
+    app.restore(cfg(egress), c, app.Hook(cfg(egress), c, detail(old)), _budget(t, 900), old,
+                sleep=t.sleep, clock=t.clock)
+
+    c.ec2.detach_network_interface.assert_not_called()
+    c.ec2.attach_network_interface.assert_not_called()
+
+
+# --------------------------------------------------------------------------- #
+# A function that cannot be configured still completes the hook
+# --------------------------------------------------------------------------- #
+
+def _no_env(monkeypatch):
+    monkeypatch.delenv("NAT_ASG_NAMES", raising=False)
+    monkeypatch.delenv("EGRESS_ENI_IDS", raising=False)
+
+
+def test_a_config_error_abandons_the_launch_and_says_why(monkeypatch, caplog):
+    _no_env(monkeypatch)
+    asg = Mock()
+    monkeypatch.setattr(app.boto3, "client", lambda name, **kw: asg)
+
+    out = app.handler({"detail": detail("i-x")}, None)
+
+    assert out == {"status": "ABANDON"}
+    kw = asg.complete_lifecycle_action.call_args.kwargs
+    assert kw["LifecycleActionResult"] == "ABANDON" and kw["LifecycleActionToken"] == "tok"
+    assert kw["InstanceId"] == "i-x"
+    assert "reason=config_error" in caplog.text
+
+
+def test_a_mismatched_group_list_is_a_config_error_not_a_hung_launch(monkeypatch, caplog):
+    monkeypatch.setenv("NAT_ASG_NAMES", "a,b")
+    monkeypatch.setenv("EGRESS_ENI_IDS", "eni-1")
+    asg = Mock()
+    monkeypatch.setattr(app.boto3, "client", lambda name, **kw: asg)
+
+    assert app.handler({"detail": detail("i-x")}, None) == {"status": "ABANDON"}
+    assert asg.complete_lifecycle_action.call_args.kwargs["LifecycleActionResult"] == "ABANDON"
+    assert "reason=config_error" in caplog.text and "2 entries but EGRESS_ENI_IDS has 1" in caplog.text
+
+
+def test_an_event_too_thin_to_complete_is_logged_and_left_to_the_hook_timeout(monkeypatch, caplog):
+    _no_env(monkeypatch)
+    asg = Mock()
+    monkeypatch.setattr(app.boto3, "client", lambda name, **kw: asg)
+    d = detail("i-x")
+    del d["LifecycleActionToken"]
+
+    assert app.handler({"detail": d}, None) == {"status": "error"}
+    asg.complete_lifecycle_action.assert_not_called()
+    assert "reason=event_incomplete" in caplog.text
+
+
+def test_the_handler_takes_its_deadline_from_the_lambda_context(monkeypatch):
+    fake = Mock()
+    monkeypatch.setattr(app, "Clients", lambda: fake)
+    real_config = app.Config
+    monkeypatch.setattr(app, "Config", lambda **kw: real_config(env={"NAT_ASG_NAMES": "asg", "EGRESS_ENI_IDS": "eni-1"}, **kw))
+    seen = {}
+    monkeypatch.setattr(app, "cutover", lambda cfg, clients, hook, iid, budget=None, **kw: seen.update(b=budget))
+    context = Mock()
+    context.get_remaining_time_in_millis.return_value = 700_000
+
+    app.handler({"detail": detail("i-x")}, context)
+
+    b = seen["b"]
+    now = app.time.monotonic()
+    assert 700 - app.RESTORE_RESERVE_SECONDS - 5 <= b.forward_end - now <= 700 - app.RESTORE_RESERVE_SECONDS
