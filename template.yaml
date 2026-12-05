@@ -203,6 +203,7 @@ Rules:
 Conditions:
   IsGwlb: !Equals [!Ref Mode, gwlb]
   IsNatOnly: !Equals [!Ref Mode, nat-only]
+  HasTargetGroup: !Not [!Equals [!Ref TargetGroupArn, '']]
   AutoUpdate: !Equals [!Ref AutoUpdateEnabled, 'true']
   UsesStable: !Equals [!Ref Channel, stable]
   HasAmiUpdater: !Or [!Condition AutoUpdate, !Condition UsesStable]
@@ -233,15 +234,18 @@ Resources:
     Properties:
       FunctionName: !Sub '${GatewayStackName}-gossip-secret'
       Handler: gossip_secret.handler
-      Timeout: 30
+      # 60s: SSM, then up to ~18s of retried responses to CloudFormation.
+      Timeout: 60
       Policies:
         - Version: '2012-10-17'
           Statement:
+            # Only the one parameter the gateways read; the stack's other
+            # parameters (stable-ami, WARP and SIEM tokens) sit beside it.
             - Effect: Allow
               Action:
                 - ssm:PutParameter
                 - ssm:DeleteParameter
-              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${GatewayStackName}/*'
+              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/flow/${GatewayStackName}/gossip-hmac'
 
   # ===========================================================================
   # Network details (both modes): VPC and subnet CIDRs as managed prefix lists
@@ -329,39 +333,97 @@ Resources:
       Policies:
         - Version: '2012-10-17'
           Statement:
-            # ENI/EIP actions cannot be resource-scoped at create time: the
-            # resource does not exist yet when CreateNetworkInterface /
-            # AllocateAddress are called.
+            # Reads: Describe* calls take no resource-level permissions.
             - Effect: Allow
               Action:
-                - ec2:CreateNetworkInterface
-                - ec2:DeleteNetworkInterface
-                - ec2:DescribeNetworkInterfaces
-                - ec2:AttachNetworkInterface
-                - ec2:DetachNetworkInterface
-                - ec2:ModifyNetworkInterfaceAttribute
                 - ec2:DescribeInstances
                 - ec2:DescribeSubnets
+                - ec2:DescribeNetworkInterfaces
                 - ec2:DescribeAddresses
-                - ec2:AllocateAddress
-                - ec2:ReleaseAddress
+                - autoscaling:DescribeAutoScalingGroups
+              Resource: '*'
+            # The ENIs and EIPs this function creates carry
+            # metaphor:stack-name=<GatewayStackName> from the moment they exist
+            # (aws:RequestTag), and everything it later deletes, detaches or
+            # releases is matched on that tag (ec2:ResourceTag).
+            - Effect: Allow
+              Action: ec2:CreateNetworkInterface
+              Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+              Condition:
+                StringEquals:
+                  'aws:RequestTag/metaphor:stack-name': !Ref GatewayStackName
+            # CreateNetworkInterface also needs the subnet and the security group.
+            - Effect: Allow
+              Action: ec2:CreateNetworkInterface
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*'
+                - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${PublicSecurityGroup}'
+            - Effect: Allow
+              Action: ec2:AllocateAddress
+              Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/*'
+              Condition:
+                StringEquals:
+                  'aws:RequestTag/metaphor:stack-name': !Ref GatewayStackName
+            # Tags are only ever applied at creation (TagSpecifications).
+            - Effect: Allow
+              Action: ec2:CreateTags
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+                - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/*'
+              Condition:
+                StringEquals:
+                  'ec2:CreateAction':
+                    - CreateNetworkInterface
+                    - AllocateAddress
+            - Effect: Allow
+              Action:
+                - ec2:AttachNetworkInterface
+                - ec2:DetachNetworkInterface
+                - ec2:DeleteNetworkInterface
+              Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+              Condition:
+                StringEquals:
+                  'ec2:ResourceTag/metaphor:stack-name': !Ref GatewayStackName
+            # The other end of an attach or detach is the ASG's instance, which
+            # carries no stack tag.
+            - Effect: Allow
+              Action:
+                - ec2:AttachNetworkInterface
+                - ec2:DetachNetworkInterface
+              Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+            # SourceDestCheck is cleared on the managed ENI (tagged) and on the
+            # instance's primary ENI, which the ASG's launch template does not tag.
+            - Effect: Allow
+              Action: ec2:ModifyNetworkInterfaceAttribute
+              Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+            # Only the transient EIPs it allocated are released; the pool belongs
+            # to the caller and is never tagged.
+            - Effect: Allow
+              Action: ec2:ReleaseAddress
+              Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/*'
+              Condition:
+                StringEquals:
+                  'ec2:ResourceTag/metaphor:stack-name': !Ref GatewayStackName
+            # The pool EIPs are the caller's and untagged, so these two cannot be
+            # narrowed by tag.
+            - Effect: Allow
+              Action:
                 - ec2:AssociateAddress
                 - ec2:DisassociateAddress
-                - ec2:CreateTags
               Resource: '*'
             - Effect: Allow
               Action:
                 - autoscaling:CompleteLifecycleAction
                 - autoscaling:RecordLifecycleActionHeartbeat
-                - autoscaling:DescribeAutoScalingGroups
-              Resource: '*'
+              Resource: !Sub 'arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/${AsgName}'
             # The terminating instance is deregistered from the GWLB target
             # group before its EIP is migrated, so connections drain first.
-            - Effect: Allow
-              Action:
-                - elasticloadbalancing:DeregisterTargets
-                - elasticloadbalancing:DescribeTargetHealth
-              Resource: '*'
+            - !If
+              - HasTargetGroup
+              - Effect: Allow
+                Action: elasticloadbalancing:DeregisterTargets
+                Resource: !Ref TargetGroupArn
+              - !Ref AWS::NoValue
       Events:
         Lifecycle:
           Type: EventBridgeRule
@@ -399,11 +461,31 @@ Resources:
             - Effect: Allow
               Action:
                 - ec2:DescribeAddresses
-                - ec2:DisassociateAddress
-                - ec2:ReleaseAddress
                 - ec2:DescribeNetworkInterfaces
+              Resource: '*'
+            # Only what carries this stack's tag is swept: the EIPs and ENIs the
+            # EIP manager created. A caller's own pool is never tagged.
+            - Effect: Allow
+              Action: ec2:ReleaseAddress
+              Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/*'
+              Condition:
+                StringEquals:
+                  'ec2:ResourceTag/metaphor:stack-name': !Ref GatewayStackName
+            - Effect: Allow
+              Action:
                 - ec2:DetachNetworkInterface
                 - ec2:DeleteNetworkInterface
+              Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*'
+              Condition:
+                StringEquals:
+                  'ec2:ResourceTag/metaphor:stack-name': !Ref GatewayStackName
+            - Effect: Allow
+              Action: ec2:DetachNetworkInterface
+              Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+            # An address associated with a tagged ENI is tagged itself, but the
+            # disassociate call names only the association.
+            - Effect: Allow
+              Action: ec2:DisassociateAddress
               Resource: '*'
 
   # ===========================================================================
@@ -577,9 +659,9 @@ Resources:
               Action:
                 - ssm:GetParameter
                 - ssm:GetParametersByPath
-              Resource:
-                - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::parameter/aws/service/marketplace/*'
-                - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::parameter/aws/service/marketplace/prod-34beghzp66pd4'
+              # The one product, and only it: its latest and per-version
+              # parameters, and the path itself for GetParametersByPath.
+              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::parameter/aws/service/marketplace/prod-34beghzp66pd4*'
             - Effect: Allow
               Action:
                 - ssm:GetParameter
