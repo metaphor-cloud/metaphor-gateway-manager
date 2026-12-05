@@ -170,3 +170,24 @@ def test_every_function_logs_to_a_group_with_fourteen_days_retention(template):
         group = template["Resources"][dep]
         assert group["Type"] == "AWS::Logs::LogGroup", name
         assert group["Properties"]["RetentionInDays"] == 14, name
+
+
+def pipeline_template():
+    return yaml.load((TEMPLATE.parent / "cfn" / "pipeline.yml").read_text(), Loader=Loader)
+
+
+def test_the_pipeline_trigger_stays_within_codepipelines_eight_patterns():
+    # CodePipeline rejects a trigger with more than 8 file path patterns, and
+    # CloudFormation only finds out at update time, when it rolls back.
+    triggers = pipeline_template()["Resources"]["Pipeline"]["Properties"]["Triggers"]
+    for trigger in triggers:
+        for push in trigger["GitConfiguration"]["Push"]:
+            assert len(push["FilePaths"]["Includes"]) <= 8
+
+
+def test_the_pipeline_rules_use_only_rule_functions():
+    # A Rules block may use the rule-specific intrinsics only. Fn::Join there
+    # is refused when the change set is created.
+    text = (TEMPLATE.parent / "cfn" / "pipeline.yml").read_text()
+    rules = text[text.index("\nRules:"):text.index("\nConditions:")]
+    assert "!Join" not in rules and "Fn::Join" not in rules and "!Sub" not in rules

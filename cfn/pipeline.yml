@@ -60,7 +60,7 @@ Rules:
   BuildVpcNeedsItsNetwork:
     RuleCondition: !Not [!Equals [!Ref BuildVpcId, '']]
     Assertions:
-      # Rules allow only the rule functions, not Fn::Join. An empty
+      # Rules allow only the rule functions, not the general ones. An empty
       # CommaDelimitedList is one empty member.
       - Assert: !Not [!EachMemberEquals [!Ref BuildSubnetIds, '']]
         AssertDescription: BuildSubnetIds is required when BuildVpcId is set.
@@ -382,20 +382,18 @@ Resources:
                   Includes:
                     - !Ref GitHubBranch
                 FilePaths:
+                  # CodePipeline allows at most 8 patterns here, so related
+                  # files share a glob. LICENSE is left out: it never changes
+                  # on its own.
                   Includes:
                     - src/**
                     - tests/**
+                    - scripts/**
+                    - cfn/**
                     - template.yaml
-                    - requirements-dev.in
-                    - requirements-dev.txt
-                    - requirements-publish.in
-                    - requirements-publish.txt
-                    - buildspec-test.yml
-                    - buildspec-publish.yml
-                    - scripts/publish.sh
-                    - cfn/pipeline.yml
+                    - requirements-*
+                    - buildspec-*.yml
                     - README.md
-                    - LICENSE
       Stages:
         - Name: Source
           Actions:
