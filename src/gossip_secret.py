@@ -8,13 +8,30 @@ FLOW_GOSSIP_SECRET_SOURCE=ssm://<ParameterName>.
 
 import base64
 import json
+import logging
 import secrets
+import time
 import urllib.request
 
 import boto3
 
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
 
-def cfn_send(event, context, status, data):
+
+# The CloudFormation response goes to a presigned URL. A slow or failing PUT must
+# neither hang the function nor be retried forever, or the stack waits out the
+# custom resource's own timeout (an hour). Worst case here is
+# SEND_ATTEMPTS * SEND_TIMEOUT_SECONDS + the backoffs, which the templates'
+# function Timeout has to exceed (a shape test holds that).
+SEND_ATTEMPTS = 3
+SEND_TIMEOUT_SECONDS = 5
+SEND_BACKOFF_SECONDS = 1
+
+
+def cfn_send(event, context, status, data, sleep=time.sleep):
+    """PUT the response. Returns whether CloudFormation accepted it; never
+    raises, so a failure in an except path cannot become a second failure."""
     body = json.dumps({
         "Status": status,
         "Reason": "See " + context.log_stream_name,
@@ -25,12 +42,23 @@ def cfn_send(event, context, status, data):
         "Data": data,
     }).encode()
     req = urllib.request.Request(event["ResponseURL"], data=body, headers={"content-type": ""}, method="PUT")
-    urllib.request.urlopen(req)
+    for attempt in range(1, SEND_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=SEND_TIMEOUT_SECONDS):
+                return True
+        except Exception as e:
+            logger.error("response to CloudFormation failed (reason=cfn_send_failed attempt=%d/%d): %s: %s",
+                         attempt, SEND_ATTEMPTS, type(e).__name__, e)
+            if attempt < SEND_ATTEMPTS:
+                sleep(SEND_BACKOFF_SECONDS * attempt)
+    return False
 
 
 def handler(event, context):
-    name = event["ResourceProperties"]["ParameterName"]
+    name = event.get("ResourceProperties", {}).get("ParameterName")
     try:
+        if not name:
+            raise ValueError("ParameterName is required")
         ssm = boto3.client("ssm")
         if event["RequestType"] == "Delete":
             try:
@@ -45,5 +73,6 @@ def handler(event, context):
                 pass
         cfn_send(event, context, "SUCCESS", {"ParameterName": name})
     except Exception as e:
-        print(f"gossip secret {event['RequestType']} for {name} failed (reason=ssm_error): {type(e).__name__}: {e}")
+        logger.error("gossip secret %s for %s failed (reason=ssm_error): %s: %s",
+                     event["RequestType"], name, type(e).__name__, e)
         cfn_send(event, context, "FAILED", {"Error": str(e)})

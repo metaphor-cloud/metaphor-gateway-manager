@@ -149,7 +149,17 @@ def wait_until_valid(clients, name, version, timeout=60, interval=2):
         time.sleep(interval)
 
 
-def cfn_send(event, context, status, data, reason=""):
+# The CloudFormation response goes to a presigned URL. A slow or failing PUT must
+# neither hang the function nor be retried forever, or the stack waits out the
+# custom resource's own timeout (an hour).
+SEND_ATTEMPTS = 3
+SEND_TIMEOUT_SECONDS = 5
+SEND_BACKOFF_SECONDS = 1
+
+
+def cfn_send(event, context, status, data, reason="", sleep=time.sleep):
+    """PUT the response. Returns whether CloudFormation accepted it; never
+    raises, so a failure in an except path cannot become a second failure."""
     body = json.dumps({
         "Status": status,
         "Reason": reason or "See " + getattr(context, "log_stream_name", "the function log"),
@@ -160,7 +170,16 @@ def cfn_send(event, context, status, data, reason=""):
         "Data": data,
     }).encode()
     req = urllib.request.Request(event["ResponseURL"], data=body, headers={"content-type": ""}, method="PUT")
-    urllib.request.urlopen(req)
+    for attempt in range(1, SEND_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=SEND_TIMEOUT_SECONDS):
+                return True
+        except Exception as e:
+            logger.error("response to CloudFormation failed (reason=cfn_send_failed attempt=%d/%d): %s: %s",
+                         attempt, SEND_ATTEMPTS, type(e).__name__, e)
+            if attempt < SEND_ATTEMPTS:
+                sleep(SEND_BACKOFF_SECONDS * attempt)
+    return False
 
 
 def stable_resource(event, context, cfg, clients):

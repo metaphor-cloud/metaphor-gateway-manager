@@ -6,7 +6,7 @@ sent.
 
 import json
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import boto3
 import pytest
@@ -39,8 +39,9 @@ def run(e):
 def responses():
     sent = []
 
-    def capture(req):
+    def capture(req, timeout=None):
         sent.append(json.loads(req.data))
+        return MagicMock()
 
     with patch("urllib.request.urlopen", side_effect=capture):
         yield sent
@@ -212,3 +213,101 @@ def test_delete_after_a_failed_create_touches_nothing(ec2, responses):
 def test_a_failed_delete_does_not_block_the_stack(ec2, responses):
     run(event("Delete", physical="pl-00000000000000000", VpcId="vpc-1", Name="s-vpc"))
     assert responses[-1]["Status"] == "SUCCESS"
+
+
+# --- gateway shape check -----------------------------------------------------
+
+SUBNETS = ["subnet-a", "subnet-b"]
+POOL4 = "eipalloc-1,eipalloc-2,eipalloc-3,eipalloc-4"
+
+
+def shape(**over):
+    props = {"PublicSubnetIds": SUBNETS, "DesiredCapacity": "2", "EipsPerAz": "1", "EipAllocationIds": ""}
+    props.update(over)
+    return props
+
+
+def rejected(props):
+    with pytest.raises(network_details.GatewayShapeError) as e:
+        network_details.check_gateway_shape(props)
+    return str(e.value)
+
+
+def test_a_desired_capacity_below_the_az_count_is_rejected_with_the_numbers():
+    msg = rejected(shape(DesiredCapacity="1"))
+    assert "DesiredCapacity is 1" in msg and "2 public subnets" in msg and "at least 2" in msg
+
+
+@pytest.mark.parametrize("desired", ["2", "3", "10"])
+def test_a_desired_capacity_at_or_above_the_az_count_is_accepted(desired):
+    network_details.check_gateway_shape(shape(DesiredCapacity=desired))
+
+
+def test_a_pool_of_the_wrong_length_is_rejected_with_the_numbers():
+    msg = rejected(shape(EipsPerAz="2", EipAllocationIds="eipalloc-1,eipalloc-2,eipalloc-3"))
+    assert "lists 3 Elastic IPs" in msg and "EipsPerAz is 2" in msg and "needs 4" in msg
+
+
+def test_a_pool_of_exactly_eips_per_az_times_subnets_is_accepted():
+    network_details.check_gateway_shape(shape(EipsPerAz="2", EipAllocationIds=POOL4))
+    network_details.check_gateway_shape(shape(EipsPerAz="1", EipAllocationIds="eipalloc-1, eipalloc-2"))
+
+
+def test_an_empty_pool_is_not_rejected_at_any_eips_per_az():
+    for per_az in ("0", "1", "2"):
+        network_details.check_gateway_shape(shape(EipsPerAz=per_az, EipAllocationIds=""))
+
+
+def test_single_eni_with_no_pool_is_not_rejected():
+    # EipsPerAz=0 and no allocation ids is the supported single-ENI shape.
+    network_details.check_gateway_shape(shape(EipsPerAz="0", EipAllocationIds=""))
+
+
+def test_single_eni_with_a_pool_is_rejected():
+    assert "EipsPerAz is 0" in rejected(shape(EipsPerAz="0", EipAllocationIds="eipalloc-1"))
+
+
+def test_the_check_only_runs_when_public_subnets_are_given():
+    # NAT-only and every other NetworkDetails consumer pass none of these.
+    network_details.check_gateway_shape({"VpcId": "vpc-1", "Name": "n"})
+    network_details.check_gateway_shape({"DesiredCapacity": "1", "EipAllocationIds": "eipalloc-1"})
+
+
+def test_public_subnets_may_arrive_as_a_comma_separated_string():
+    assert "2 public subnets" in rejected(shape(PublicSubnetIds="subnet-a,subnet-b", DesiredCapacity="1"))
+
+
+def test_a_rejected_shape_fails_the_resource_with_the_reason_and_creates_nothing(ec2, responses, caplog):
+    vpc = ec2.create_vpc(CidrBlock="10.0.0.0/16")["Vpc"]["VpcId"]
+    sn = [ec2.create_subnet(VpcId=vpc, CidrBlock=f"10.0.{i}.0/24")["Subnet"]["SubnetId"] for i in range(2)]
+
+    run(event("Create", SubnetIds=sn, Name="s-gwlb", PublicSubnetIds=sn, DesiredCapacity="1",
+              EipsPerAz="1", EipAllocationIds=""))
+
+    assert responses[-1]["Status"] == "FAILED"
+    assert "DesiredCapacity is 1" in responses[-1]["Reason"]
+    assert ec2.describe_managed_prefix_lists(
+        Filters=[{"Name": "owner-id", "Values": ["123456789012"]}])["PrefixLists"] == []
+    assert "reason=gateway_shape_invalid" in caplog.text
+
+
+def test_a_rejected_update_keeps_the_existing_physical_id(ec2, responses):
+    vpc = ec2.create_vpc(CidrBlock="10.0.0.0/16")["Vpc"]["VpcId"]
+    sn = [ec2.create_subnet(VpcId=vpc, CidrBlock=f"10.0.{i}.0/24")["Subnet"]["SubnetId"] for i in range(2)]
+    run(event("Create", SubnetIds=sn, Name="s-gwlb"))
+    pl = responses[-1]["PhysicalResourceId"]
+
+    run(event("Update", physical=pl, SubnetIds=sn, Name="s-gwlb", PublicSubnetIds=sn, DesiredCapacity="1"))
+
+    assert responses[-1]["Status"] == "FAILED" and responses[-1]["PhysicalResourceId"] == pl
+
+
+def test_a_valid_shape_still_builds_the_prefix_list(ec2, responses):
+    vpc = ec2.create_vpc(CidrBlock="10.0.0.0/16")["Vpc"]["VpcId"]
+    sn = [ec2.create_subnet(VpcId=vpc, CidrBlock=f"10.0.{i}.0/24")["Subnet"]["SubnetId"] for i in range(2)]
+
+    run(event("Create", SubnetIds=sn, Name="s-gwlb", PublicSubnetIds=sn, DesiredCapacity="2",
+              EipsPerAz="0", EipAllocationIds=""))
+
+    assert responses[-1]["Status"] == "SUCCESS"
+    assert entries(ec2, responses[-1]["Data"]["PrefixListId"]) == ["10.0.0.0/24", "10.0.1.0/24"]

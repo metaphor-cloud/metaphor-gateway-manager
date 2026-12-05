@@ -71,6 +71,13 @@ GwlbSubnetPrefixList:
     ServiceToken: !GetAtt GatewayManager.Outputs.NetworkDetailsServiceToken
     Name: !Sub '${AWS::StackName}-gwlb-subnets'
     SubnetIds: !Join [',', [!Ref ApplianceSubnetA, !Ref ApplianceSubnetB]]
+    # Optional gateway shape check (gwlb): fails the stack, with the numbers in
+    # the Reason, when DesiredCapacity is below the number of public subnets or
+    # a non-empty EipAllocationIds is not EipsPerAz x subnets long.
+    PublicSubnetIds: !Ref PublicSubnets
+    DesiredCapacity: !Ref DesiredCapacity
+    EipsPerAz: !Ref EipsPerAz
+    EipAllocationIds: !Ref EipAllocationIds
 
 # then, in a security group rule:
 #   SourcePrefixListId: !GetAtt VpcPrefixList.PrefixListId

@@ -7,7 +7,7 @@ sent.
 import base64
 import json
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import boto3
 import pytest
@@ -34,8 +34,9 @@ def event(request_type, **props):
 def responses():
     sent = []
 
-    def capture(req):
+    def capture(req, timeout=None):
         sent.append(json.loads(req.data))
+        return MagicMock()
 
     with patch("urllib.request.urlopen", side_effect=capture):
         yield sent
@@ -80,11 +81,11 @@ def test_delete_removes_the_key_and_tolerates_it_missing(aws, responses):
     assert [r["Status"] for r in responses] == ["SUCCESS", "SUCCESS", "SUCCESS"]
 
 
-def test_an_ssm_failure_reports_failed_and_logs_why(aws, responses, capsys):
+def test_an_ssm_failure_reports_failed_and_logs_why(aws, responses, caplog):
     with patch("boto3.client", side_effect=RuntimeError("no ssm")):
         gossip_secret.handler(event("Create", ParameterName="/flow/s/gossip-hmac"), CONTEXT)
     assert responses[-1]["Status"] == "FAILED"
-    assert "reason=ssm_error" in capsys.readouterr().out
+    assert "reason=ssm_error" in caplog.text
 
 
 # --- eip_cleanup -------------------------------------------------------------
@@ -137,8 +138,68 @@ def test_create_and_update_touch_nothing(aws, responses):
     assert [r["Status"] for r in responses] == ["SUCCESS", "SUCCESS"]
 
 
-def test_a_failed_sweep_still_reports_success_and_logs_why(aws, responses, capsys):
+def test_a_failed_sweep_still_reports_success_and_logs_why(aws, responses, caplog):
     with patch("boto3.client", side_effect=RuntimeError("no ec2")):
         eip_cleanup.handler(event("Delete", StackName="s"), CONTEXT)
     assert responses[-1]["Status"] == "SUCCESS"
-    assert "reason=sweep_failed" in capsys.readouterr().out
+    assert "reason=sweep_failed" in caplog.text
+
+
+# --- the response to CloudFormation ------------------------------------------
+
+import ami_updater  # noqa: E402
+import network_details  # noqa: E402
+
+SENDERS = [
+    pytest.param(gossip_secret, lambda m, e: m.cfn_send(e, CONTEXT, "SUCCESS", {}), id="gossip_secret"),
+    pytest.param(eip_cleanup, lambda m, e: m.cfn_send(e, CONTEXT, "SUCCESS"), id="eip_cleanup"),
+    pytest.param(network_details, lambda m, e: m.cfn_send(e, CONTEXT, "SUCCESS"), id="network_details"),
+    pytest.param(ami_updater, lambda m, e: m.cfn_send(e, CONTEXT, "SUCCESS", {}), id="ami_updater"),
+]
+
+
+@pytest.mark.parametrize("module,send", SENDERS)
+def test_the_response_put_has_a_timeout_and_retries_a_slow_url(module, send):
+    calls = []
+
+    def urlopen(req, timeout=None):
+        calls.append(timeout)
+        if len(calls) < 3:
+            raise TimeoutError("timed out")
+        return MagicMock()
+
+    with patch("urllib.request.urlopen", side_effect=urlopen), patch.object(module.time, "sleep"):
+        assert send(module, event("Delete", StackName="s")) is True
+
+    assert calls == [module.SEND_TIMEOUT_SECONDS] * 3
+
+
+@pytest.mark.parametrize("module,send", SENDERS)
+def test_a_response_that_never_lands_is_logged_and_does_not_raise(module, send, caplog):
+    sleeps = []
+    with patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")) as u, \
+            patch.object(module.time, "sleep", side_effect=sleeps.append):
+        assert send(module, event("Delete", StackName="s")) is False
+
+    assert u.call_count == module.SEND_ATTEMPTS, "bounded"
+    assert caplog.text.count("reason=cfn_send_failed") == module.SEND_ATTEMPTS
+    assert sum(sleeps) <= 10
+
+
+def test_an_error_path_whose_response_also_fails_does_not_become_a_second_failure(aws, caplog):
+    # gossip_secret: ssm fails, the FAILED response then times out. The handler
+    # returns; both failures are in the log with their reasons.
+    with patch("boto3.client", side_effect=RuntimeError("no ssm")), \
+            patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")), \
+            patch.object(gossip_secret.time, "sleep"):
+        gossip_secret.handler(event("Create", ParameterName="/flow/s/gossip-hmac"), CONTEXT)
+
+    assert "reason=ssm_error" in caplog.text and "reason=cfn_send_failed" in caplog.text
+
+
+def test_the_slowest_response_fits_inside_each_function_timeout():
+    # gossip_secret runs with a 60s Timeout in the templates (template shape test),
+    # so a full failed send plus the SSM call has to stay well under it.
+    worst = gossip_secret.SEND_ATTEMPTS * gossip_secret.SEND_TIMEOUT_SECONDS + \
+        sum(gossip_secret.SEND_BACKOFF_SECONDS * a for a in range(1, gossip_secret.SEND_ATTEMPTS))
+    assert worst <= 20

@@ -13,13 +13,29 @@ every failure is logged.
 """
 
 import json
+import logging
 import time
 import urllib.request
 
 import boto3
 
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
 
-def cfn_send(event, context, status, data=None):
+
+# The CloudFormation response goes to a presigned URL. A slow or failing PUT must
+# neither hang the function nor be retried forever, or the stack waits out the
+# custom resource's own timeout (an hour). Worst case here is
+# SEND_ATTEMPTS * SEND_TIMEOUT_SECONDS + the backoffs, which the templates'
+# function Timeout has to exceed (a shape test holds that).
+SEND_ATTEMPTS = 3
+SEND_TIMEOUT_SECONDS = 5
+SEND_BACKOFF_SECONDS = 1
+
+
+def cfn_send(event, context, status, data=None, sleep=time.sleep):
+    """PUT the response. Returns whether CloudFormation accepted it; never
+    raises, so a failure in an except path cannot become a second failure."""
     body = json.dumps({
         "Status": status,
         "Reason": "See " + context.log_stream_name,
@@ -30,7 +46,16 @@ def cfn_send(event, context, status, data=None):
         "Data": data or {},
     }).encode()
     req = urllib.request.Request(event["ResponseURL"], data=body, headers={"content-type": ""}, method="PUT")
-    urllib.request.urlopen(req)
+    for attempt in range(1, SEND_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=SEND_TIMEOUT_SECONDS):
+                return True
+        except Exception as e:
+            logger.error("response to CloudFormation failed (reason=cfn_send_failed attempt=%d/%d): %s: %s",
+                         attempt, SEND_ATTEMPTS, type(e).__name__, e)
+            if attempt < SEND_ATTEMPTS:
+                sleep(SEND_BACKOFF_SECONDS * attempt)
+    return False
 
 
 def release_orphan_eips(ec2, stack):
@@ -43,15 +68,15 @@ def release_orphan_eips(ec2, stack):
         if aid:
             try:
                 ec2.disassociate_address(AssociationId=aid)
-                print(f"Disassociated {aid}")
+                logger.info("disassociated %s (stack=%s)", aid, stack)
             except Exception as e:
-                print(f"disassociate {aid} failed: {e}")
+                logger.error("disassociate %s failed (reason=disassociate_failed): %s: %s", aid, type(e).__name__, e)
         if alid:
             try:
                 ec2.release_address(AllocationId=alid)
-                print(f"Released orphan EIP {alid} (stack={stack})")
+                logger.info("released orphan EIP %s (stack=%s)", alid, stack)
             except Exception as e:
-                print(f"release {alid} failed: {e}")
+                logger.error("release %s failed (reason=release_failed): %s: %s", alid, type(e).__name__, e)
 
 
 def delete_orphan_enis(ec2, stack, sleep=time.sleep):
@@ -69,9 +94,9 @@ def delete_orphan_enis(ec2, stack, sleep=time.sleep):
         if att and att.get("AttachmentId"):
             try:
                 ec2.detach_network_interface(AttachmentId=att["AttachmentId"], Force=True)
-                print(f"Detached {ni}")
+                logger.info("detached %s (stack=%s)", ni, stack)
             except Exception as e:
-                print(f"detach {ni} failed: {e}")
+                logger.error("detach %s failed (reason=detach_failed): %s: %s", ni, type(e).__name__, e)
             # Wait up to 60s for status=available.
             for _ in range(30):
                 try:
@@ -83,9 +108,9 @@ def delete_orphan_enis(ec2, stack, sleep=time.sleep):
                 sleep(2)
         try:
             ec2.delete_network_interface(NetworkInterfaceId=ni)
-            print(f"Deleted orphan ENI {ni} (stack={stack})")
+            logger.info("deleted orphan ENI %s (stack=%s)", ni, stack)
         except Exception as e:
-            print(f"delete {ni} failed: {e}")
+            logger.error("delete %s failed (reason=delete_failed): %s: %s", ni, type(e).__name__, e)
 
 
 def handler(event, context):
@@ -97,5 +122,5 @@ def handler(event, context):
             delete_orphan_enis(ec2, stack)
         cfn_send(event, context, "SUCCESS")
     except Exception as e:
-        print(f"EipCleanup handler error (reason=sweep_failed): {type(e).__name__}: {e}")
+        logger.error("EipCleanup sweep failed (reason=sweep_failed): %s: %s", type(e).__name__, e)
         cfn_send(event, context, "SUCCESS")
