@@ -60,7 +60,9 @@ Rules:
   BuildVpcNeedsItsNetwork:
     RuleCondition: !Not [!Equals [!Ref BuildVpcId, '']]
     Assertions:
-      - Assert: !Not [!Equals [!Join ['', !Ref BuildSubnetIds], '']]
+      # Rules allow only the rule functions, not Fn::Join. An empty
+      # CommaDelimitedList is one empty member.
+      - Assert: !Not [!EachMemberEquals [!Ref BuildSubnetIds, '']]
         AssertDescription: BuildSubnetIds is required when BuildVpcId is set.
       - Assert: !Not [!Equals [!Ref BuildSecurityGroupId, '']]
         AssertDescription: BuildSecurityGroupId is required when BuildVpcId is set.
